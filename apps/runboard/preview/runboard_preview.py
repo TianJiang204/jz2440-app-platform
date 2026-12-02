@@ -32,6 +32,7 @@ from apps.runboard.host.codex_usage_provider import (  # noqa: E402
 
 
 SCENARIOS = {
+    "dual_gpu": "dual_gpu.json",
     "idle": "idle.json",
     "single": "single.json",
     "double": "double.json",
@@ -344,12 +345,9 @@ class RunBoardPreview:
         load = server.get("loadAverage") or {}
         self.text(14, 28, shorten(server.get("displayName") or server["id"], 18), size=7, color="muted")
         if self.snapshot.layout_mode == "matrix" or server_offline or not snapshot["experiments"] or len(snapshot["experiments"]) >= 1:
-            resource_line = "CPU {} RAM {} GPU {} {}/{}G".format(
+            resource_line = "CPU {} RAM {}".format(
                 "--%" if server_offline else fmt_percent(server.get("cpuPercent")),
                 "--%" if server_offline else fmt_percent(ram.get("usedPercent")),
-                "--%" if server_offline else fmt_percent(gpu.get("utilizationPercent")),
-                "--" if server_offline else fmt_number(gpu.get("memoryUsedGiB")),
-                "--" if server_offline else fmt_number(gpu.get("memoryTotalGiB"), 0),
             )
             self.text(468, 28, shorten(resource_line, 44), size=7, color="cyan", anchor="ne", bold=True)
         else:
@@ -362,6 +360,32 @@ class RunBoardPreview:
                 fmt_number(gpu.get("memoryUsedGiB")), fmt_number(gpu.get("memoryTotalGiB"), 0),
                 fmt_number(gpu.get("temperatureC"), 0)), size=7, color="muted")
         self.line([(14, 46), (466, 46)], COLORS["line"])
+
+        devices = gpu.get("devices") or []
+        if devices and not server_offline:
+            for pos, device in enumerate(devices[:2]):
+                y = 49 + pos * 92
+                self.box(12, y, 468, y + 88, COLORS["panel"], COLORS["line"])
+                self.text(20, y + 5, "GPU " + str(device.get("index", pos)), size=8, bold=True)
+                self.text(20, y + 22, "UTIL " + fmt_percent(device.get("utilizationPercent")), size=7, color="muted")
+                self.progress(20, y + 37, 160, device.get("utilizationPercent"), "green")
+                self.text(20, y + 54, "VRAM {}/{}G".format(fmt_number(device.get("memoryUsedGiB")), fmt_number(device.get("memoryTotalGiB"), 0)), size=7, color="muted")
+                used, total = device.get("memoryUsedGiB"), device.get("memoryTotalGiB")
+                self.progress(20, y + 68, 160, 100.0 * used / total if used is not None and total else None, "blue")
+                self.text(195, y + 5, "EXPERIMENT", size=7, color="muted")
+                self.text(370, y + 5, "USER", size=7, color="muted")
+                assignments = sorted(device.get("experiments") or [], key=lambda e: (-float(e.get("memoryMiB") or 0), e["name"], e["user"]))
+                if not assignments:
+                    self.text(195, y + 27, "IDLE", size=7, color="green")
+                for row, item in enumerate(assignments[:2]):
+                    self.text(195, y + 25 + row * 20, shorten(item["name"], 19), size=7)
+                    self.text(370, y + 25 + row * 20, shorten(item["user"], 10), size=7)
+                extra = max(0, len(assignments) - 2) + int(device.get("additionalExperiments") or 0)
+                if extra:
+                    self.text(370, y + 66, "+{} MORE".format(extra), size=7, color="muted")
+            self.draw_matrix_usage(snapshot["codexUsage"], 0, 240, 480, 32)
+            self.text(466, 250, fmt_updated(snapshot), size=8, color="muted", anchor="ne")
+            return
 
         experiments = snapshot["experiments"]
         if server_offline:

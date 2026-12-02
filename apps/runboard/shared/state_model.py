@@ -124,6 +124,31 @@ def validate_snapshot(data: Dict[str, Any]) -> Snapshot:
     _optional_text(gpu, "name", "server.gpu")
     for key, minimum, maximum in (("utilizationPercent", 0, 100), ("memoryUsedGiB", 0, None), ("memoryTotalGiB", 0.0001, None), ("temperatureC", -100, 200)):
         _optional_number(gpu, key, "server.gpu", minimum, maximum)
+    devices = gpu.get("devices", [])
+    if not isinstance(devices, list) or len(devices) > 2:
+        raise ValueError("server.gpu.devices must contain at most two devices")
+    seen_gpu_ids = set()
+    for index, device in enumerate(devices):
+        path = "server.gpu.devices[{}]".format(index)
+        if not isinstance(device, dict):
+            raise ValueError("{} must be an object".format(path))
+        gpu_id = _require(device, "uuid", path)
+        _text(gpu_id, path + ".uuid")
+        if gpu_id in seen_gpu_ids:
+            raise ValueError("GPU UUIDs must be unique")
+        seen_gpu_ids.add(gpu_id)
+        for key in ("index", "name"):
+            _text(_require(device, key, path), path + "." + key)
+        for key, low, high in (("utilizationPercent", 0, 100), ("memoryUsedGiB", 0, None), ("memoryTotalGiB", 0.0001, None)):
+            _optional_number(device, key, path, low, high)
+        assignments = _require(device, "experiments", path)
+        if not isinstance(assignments, list) or len(assignments) > 64:
+            raise ValueError("{}.experiments must be a bounded list".format(path))
+        for item in assignments:
+            if not isinstance(item, dict):
+                raise ValueError("GPU experiment assignment must be an object")
+            for key in ("name", "user", "status"):
+                _text(_require(item, key, path + ".experiments"), path + ".experiments." + key)
     if "loadAverage" in server and server["loadAverage"] is not None:
         load = server["loadAverage"]
         if not isinstance(load, dict):

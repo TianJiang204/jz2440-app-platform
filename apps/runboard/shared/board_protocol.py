@@ -58,6 +58,19 @@ def _put(fields: List[str], key: str, value: Any) -> None:
     fields.append("{}={}".format(key, _value(value)))
 
 
+def _display_value(value: Any, max_bytes: int = 48) -> str:
+    """Bound percent-encoded display text without splitting UTF-8 characters."""
+    if value is None:
+        return "?"
+    result = ""
+    for char in str(value):
+        encoded = quote(char, safe="-_.~")
+        if len(result) + len(encoded) > max_bytes:
+            break
+        result += encoded
+    return result or "?"
+
+
 def _public_collection_error(value: Any) -> Optional[str]:
     """Reduce provider failures to safe board-visible categories.
 
@@ -146,6 +159,8 @@ def encode_state(data: Dict[str, Any], sequence: int = 0) -> bytes:
     load = server.get("loadAverage") or {}
     usage = snapshot["codexUsage"]
     freshness = snapshot.get("freshness") or {}
+    devices = gpu.get("devices") or []
+    compact = bool(devices)
     fields: List[str] = []
     _put(fields, "V", 1)
     _put(fields, "SEQ", sequence)
@@ -155,7 +170,7 @@ def encode_state(data: Dict[str, Any], sequence: int = 0) -> bytes:
     _put(fields, "SF", (freshness.get("server") or {}).get("state", "fresh"))
     _put(fields, "CF", (freshness.get("codexUsage") or {}).get("state", "fresh"))
     job = snapshot.get("job")
-    if isinstance(job, dict) and isinstance(job.get("matrixTotal"), int) and job.get("matrixTotal", 0) > 0:
+    if not compact and isinstance(job, dict) and isinstance(job.get("matrixTotal"), int) and job.get("matrixTotal", 0) > 0:
         _put(fields, "JN", job.get("name"))
         _put(fields, "MC", job.get("matrixCompleted"))
         _put(fields, "MT", job.get("matrixTotal"))
@@ -165,19 +180,36 @@ def encode_state(data: Dict[str, Any], sequence: int = 0) -> bytes:
     _put(fields, "SD", server.get("displayName"))
     _put(fields, "SS", server.get("status"))
     _put(fields, "CPU", server.get("cpuPercent"))
-    _put(fields, "RU", ram.get("usedGiB"))
-    _put(fields, "RT", ram.get("totalGiB"))
+    if not compact:
+        _put(fields, "RU", ram.get("usedGiB"))
+        _put(fields, "RT", ram.get("totalGiB"))
     _put(fields, "RP", ram.get("usedPercent"))
-    _put(fields, "GN", gpu.get("name"))
-    _put(fields, "GU", gpu.get("utilizationPercent"))
-    _put(fields, "GMU", gpu.get("memoryUsedGiB"))
-    _put(fields, "GMT", gpu.get("memoryTotalGiB"))
-    _put(fields, "GT", gpu.get("temperatureC"))
-    _put(fields, "LA1", load.get("one"))
-    _put(fields, "LA5", load.get("five"))
-    _put(fields, "LA15", load.get("fifteen"))
-    _put(fields, "UP", server.get("uptimeSeconds"))
-    experiments = snapshot.get("experiments", [])[:2]
+    if not compact:
+        _put(fields, "GN", gpu.get("name"))
+        _put(fields, "GU", gpu.get("utilizationPercent"))
+        _put(fields, "GMU", gpu.get("memoryUsedGiB"))
+        _put(fields, "GMT", gpu.get("memoryTotalGiB"))
+        _put(fields, "GT", gpu.get("temperatureC"))
+    _put(fields, "GC", len(devices))
+    for gpu_pos, device in enumerate(devices[:2]):
+        prefix = "G{}".format(gpu_pos)
+        _put(fields, prefix + "I", device.get("index"))
+        _put(fields, prefix + "P", device.get("utilizationPercent"))
+        _put(fields, prefix + "MU", device.get("memoryUsedGiB"))
+        _put(fields, prefix + "MT", device.get("memoryTotalGiB"))
+        assignments = sorted(device.get("experiments") or [], key=lambda item: (-float(item.get("memoryMiB") or 0), item["name"], item["user"]))
+        _put(fields, prefix + "C", min(2, len(assignments)))
+        _put(fields, prefix + "X", max(0, len(assignments) - 2))
+        for row, experiment in enumerate(assignments[:2]):
+            item_prefix = "{}E{}".format(prefix, row)
+            fields.append(item_prefix + "N=" + _display_value(experiment.get("name")))
+            fields.append(item_prefix + "U=" + _display_value(experiment.get("user"), 24))
+    if not compact:
+        _put(fields, "LA1", load.get("one"))
+        _put(fields, "LA5", load.get("five"))
+        _put(fields, "LA15", load.get("fifteen"))
+        _put(fields, "UP", server.get("uptimeSeconds"))
+    experiments = [] if compact else snapshot.get("experiments", [])[:2]
     _put(fields, "EC", len(experiments))
     for index, experiment in enumerate(experiments):
         fields.extend(_experiment_fields(index, experiment))
@@ -189,6 +221,8 @@ def encode_state(data: Dict[str, Any], sequence: int = 0) -> bytes:
     _put(fields, "CPS", usage.get("providerStatus"))
     _put(fields, "ERR", _public_collection_error(snapshot.get("collectionError")))
     payload = "|".join(fields).encode("ascii")
+    if len(payload) + len(str(len(payload))) + 16 > 767:
+        raise ProtocolError("RB1 frame exceeds target receive limit")
     checksum = crc_hqx(payload, 0xFFFF)
     return b"RB1|L=" + str(len(payload)).encode("ascii") + b"|" + payload + b"|CRC=" + "{:04X}".format(checksum).encode("ascii") + b"\n"
 
@@ -234,6 +268,31 @@ def decode_frame(frame: bytes) -> Dict[str, Any]:
                 "memoryUsedGiB": _number(fields, "GMU"), "memoryTotalGiB": _number(fields, "GMT"),
                 "temperatureC": _number(fields, "GT")},
     }
+    gpu_count = _number(fields, "GC", integer=True) or 0
+    if gpu_count < 0 or gpu_count > 2:
+        raise ProtocolError("GPU count must be 0, 1 or 2")
+    devices = []
+    for gpu_pos in range(gpu_count):
+        prefix = "G{}".format(gpu_pos)
+        item_count = _number(fields, prefix + "C", integer=True) or 0
+        if item_count < 0 or item_count > 2:
+            raise ProtocolError("per-GPU visible experiment count must be 0..2")
+        assignments = []
+        for row in range(item_count):
+            item_prefix = "{}E{}".format(prefix, row)
+            assignments.append({"name": _field(fields, item_prefix + "N", "unknown"),
+                                "user": _field(fields, item_prefix + "U", "unknown"),
+                                "status": _field(fields, item_prefix + "S", "UNKNOWN")})
+        devices.append({"index": _field(fields, prefix + "I", str(gpu_pos)),
+                        "uuid": _field(fields, prefix + "U", "legacy-{}".format(gpu_pos)),
+                        "name": _field(fields, prefix + "N", "GPU"),
+                        "utilizationPercent": _number(fields, prefix + "P"),
+                        "memoryUsedGiB": _number(fields, prefix + "MU"),
+                        "memoryTotalGiB": _number(fields, prefix + "MT"),
+                        "temperatureC": None, "experiments": assignments,
+                        "additionalExperiments": _number(fields, prefix + "X", integer=True) or 0})
+    if devices:
+        server["gpu"]["devices"] = devices
     experiments = []
     for index in range(count):
         prefix = "E{}".format(index)

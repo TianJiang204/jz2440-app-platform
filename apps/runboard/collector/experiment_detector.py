@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PurePosixPath
 import re
+import shlex
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .parsers import GPUProcess, ProcessInfo
@@ -22,6 +23,7 @@ class ExperimentMetadata:
     progress_scope: Optional[str] = None
     started_at: Optional[datetime] = None
     started_at_source: Optional[str] = None
+    iters_per_round: Optional[int] = None
 
 
 def _argument(command: str, key: str) -> Optional[str]:
@@ -41,6 +43,28 @@ def _cell_name(work_dir: Optional[str]) -> Optional[str]:
         return path.parents[2].name
     except IndexError:
         return None
+
+
+def _process_identity(process: ProcessInfo) -> Optional[str]:
+    """Use an explicit Python module/script; do not invent a name from a PID."""
+    try:
+        args = shlex.split(process.command)
+    except ValueError:
+        return None
+    if not args or "python" not in PurePosixPath(args[0]).name.lower():
+        return None
+    if len(args) >= 3 and args[1] == "-m":
+        parts = args[2].split(".")
+        candidate = parts[-1]
+        if candidate.lower() in {"train", "run", "main", "worker", "__main__"} and len(parts) > 1:
+            candidate = parts[-2]
+    elif len(args) >= 2 and args[1].endswith(".py"):
+        candidate = PurePosixPath(args[1]).stem
+    else:
+        return None
+    if candidate.lower() in {"train", "run", "main", "worker", "__main__"}:
+        return None
+    return candidate if re.fullmatch(r"[A-Za-z0-9_.-]{2,80}", candidate) else None
 
 
 def _root_pid(pid: int, processes: Dict[int, ProcessInfo]) -> int:
@@ -83,7 +107,8 @@ class ExperimentDetector:
                metadata: Optional[Dict[int, ExperimentMetadata]] = None,
                now: Optional[datetime] = None) -> List[Dict[str, object]]:
         metadata = metadata or {}
-        gpu_by_pid = {item.pid: item for item in gpu_processes}
+        gpu_rows = list(gpu_processes)
+        gpu_by_pid = {item.pid: item for item in gpu_rows}
         candidate_pids = set(gpu_by_pid)
         candidate_pids.update(pid for pid, process in processes.items() if _is_python_experiment(process))
 
@@ -104,7 +129,9 @@ class ExperimentDetector:
             work_dir = next((_work_dir(command) for command in commands if _work_dir(command)), None)
             cell = _cell_name(work_dir)
             meta = metadata.get(root, ExperimentMetadata())
-            name = meta.name or cell or _argument(root_process.command, "--module") or "python-job-{}".format(root)
+            identities = {_process_identity(processes[pid]) for pid in seed_pids if pid in processes}
+            identities.discard(None)
+            name = meta.name or cell or (next(iter(identities)) if len(identities) == 1 else None) or "UNKNOWN"
             current_round = None
             if work_dir:
                 match = re.search(r"round[_-](\d+)", work_dir, re.IGNORECASE)
@@ -123,8 +150,13 @@ class ExperimentDetector:
             if meta.started_at is not None and now is not None:
                 elapsed_seconds = max(0, int((now - meta.started_at).total_seconds()))
                 elapsed_source = meta.started_at_source or "INFERRED"
-            gpu_memory = sum(gpu_by_pid[pid].memory_used_mib for pid in member_pids if pid in gpu_by_pid)
+            memory_by_uuid: Dict[str, float] = {}
+            for gpu_process in gpu_rows:
+                if gpu_process.pid in member_pids and gpu_process.gpu_uuid:
+                    memory_by_uuid[gpu_process.gpu_uuid] = memory_by_uuid.get(gpu_process.gpu_uuid, 0.0) + gpu_process.memory_used_mib
+            gpu_memory = sum(item.memory_used_mib for item in gpu_rows if item.pid in member_pids)
             members_with_gpu = [processes[pid] for pid in member_pids if pid in processes and pid in gpu_by_pid]
+            gpu_uuids = sorted(memory_by_uuid)
             item: Dict[str, object] = {
                 "name": name,
                 "user": root_process.user,
@@ -142,6 +174,8 @@ class ExperimentDetector:
                 "_rootPid": root,
                 "_gpuActive": bool(members_with_gpu),
                 "_gpuMemoryMiB": gpu_memory,
+                "_gpuUUIDs": gpu_uuids,
+                "_gpuMemoryByUUID": memory_by_uuid,
                 "_commandIdentity": next((command for command in commands if "python" in command.lower()), root_process.command),
                 "_cwd": root_process.cwd,
             }

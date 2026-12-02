@@ -12,6 +12,8 @@ class GPUInfo:
     memory_used_mib: Optional[float]
     memory_total_mib: Optional[float]
     temperature_c: Optional[float]
+    index: Optional[int] = None
+    uuid: Optional[str] = None
 
 
 @dataclass
@@ -19,6 +21,7 @@ class GPUProcess:
     pid: int
     process_name: Optional[str]
     memory_used_mib: float
+    gpu_uuid: Optional[str] = None
 
 
 @dataclass
@@ -103,14 +106,16 @@ def parse_nvidia_gpus(text: str) -> List[GPUInfo]:
     result: List[GPUInfo] = []
     for line in text.splitlines():
         fields = [field.strip() for field in line.split(",")]
-        if len(fields) < 5 or not fields[0]:
+        if len(fields) >= 7 and fields[0].isdigit():
+            index, uuid, name, util, used, total, temp = fields[:7]
+        elif len(fields) >= 5 and fields[0]:
+            index, uuid, name, util, used, total, temp = str(len(result)), None, *fields[:5]
+        else:
             continue
         result.append(GPUInfo(
-            name=fields[0],
-            utilization_percent=_float(fields[1]),
-            memory_used_mib=_float(fields[2]),
-            memory_total_mib=_float(fields[3]),
-            temperature_c=_float(fields[4]),
+            name=name, utilization_percent=_float(util), memory_used_mib=_float(used),
+            memory_total_mib=_float(total), temperature_c=_float(temp),
+            index=int(index), uuid=uuid,
         ))
     return result
 
@@ -125,8 +130,12 @@ def parse_nvidia_compute(text: str) -> List[GPUProcess]:
             pid = int(fields[0])
         except ValueError:
             continue
-        memory = _float(fields[2]) or 0.0
-        result.append(GPUProcess(pid, fields[1] or None, memory))
+        if len(fields) >= 4:
+            uuid, name, memory_text = fields[1:4]
+        else:
+            uuid, name, memory_text = None, fields[1], fields[2]
+        memory = _float(memory_text) or 0.0
+        result.append(GPUProcess(pid, name or None, memory, uuid or None))
     return result
 
 

@@ -68,7 +68,23 @@
             "utilizationPercent": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
             "memoryUsedGiB": { "type": ["number", "null"], "minimum": 0 },
             "memoryTotalGiB": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-            "temperatureC": { "type": ["number", "null"], "minimum": -100, "maximum": 200 }
+            "temperatureC": { "type": ["number", "null"], "minimum": -100, "maximum": 200 },
+            "devices": {
+              "type": "array", "maxItems": 2,
+              "items": {
+                "type": "object",
+                "required": ["index", "uuid", "name", "experiments"],
+                "properties": {
+                  "index": {"type": "string"}, "uuid": {"type": "string"}, "name": {"type": "string"},
+                  "utilizationPercent": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                  "memoryUsedGiB": {"type": ["number", "null"], "minimum": 0},
+                  "memoryTotalGiB": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                  "temperatureC": {"type": ["number", "null"]},
+                  "additionalExperiments": {"type": "integer", "minimum": 0},
+                  "experiments": {"type": "array", "maxItems": 64, "items": {"type": "object", "required": ["name", "user", "status"], "properties": {"name": {"type": "string"}, "user": {"type": "string"}, "status": {"type": "string"}, "memoryMiB": {"type": "number", "minimum": 0}}}}
+                }
+              }
+            }
           }
         }
       }

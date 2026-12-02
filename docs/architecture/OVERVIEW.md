@@ -33,6 +33,13 @@ application adapter supplies its lifecycle markers and application protocol;
 the first adapter is Codex Monitor. Its quota path remains request-driven:
 `CQMREQ` from the board causes one real `CQM1` response from the host.
 
+RunBoard's host provider identifies GPU compute records by GPU UUID and groups
+related processes into research jobs. The shared snapshot retains each GPU's
+complete job list. RB1 sends per-GPU utilization, VRAM, the two highest-VRAM
+jobs and an overflow count. The RunBoard target renders the cards and the
+independently collected Codex quota. The serial lifecycle remains owned by
+the existing Board Controller and `appctl`.
+
 Board Autostart through the legacy `askfirst`/`rcS` path is explicitly
 rejected because it creates competing UART readers. Autostart is not part of
 the current platform baseline.

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1, "source": "mock", "updatedAt": "2026-12-02T18:35:00+08:00",
+  "server": {"id": "SERVER-01", "displayName": "SERVER-01", "status": "online", "cpuPercent": 18,
+    "ram": {"usedGiB": 12, "totalGiB": 64, "usedPercent": 19},
+    "gpu": {"name": "2 GPUs", "utilizationPercent": 54, "memoryUsedGiB": 18.2, "memoryTotalGiB": 32,
+      "devices": [
+        {"index": "0", "uuid": "GPU-EXAMPLE-0", "name": "GPU", "utilizationPercent": 87, "memoryUsedGiB": 12.6, "memoryTotalGiB": 16, "experiments": [
+          {"name": "FEDAVG-CIFAR10", "user": "USER-A", "status": "RUNNING", "memoryMiB": 6000},
+          {"name": "PROMPT-CD", "user": "USER-B", "status": "RUNNING", "memoryMiB": 4000},
+          {"name": "RESEARCH-JOB", "user": "USER-C", "status": "RUNNING", "memoryMiB": 1000}]},
+        {"index": "1", "uuid": "GPU-EXAMPLE-1", "name": "GPU", "utilizationPercent": 21, "memoryUsedGiB": 5.6, "memoryTotalGiB": 16, "experiments": [
+          {"name": "FEDAVG-CIFAR10", "user": "USER-A", "status": "RUNNING", "memoryMiB": 3000},
+          {"name": "SEGMENTATION", "user": "USER-D", "status": "RUNNING", "memoryMiB": 2000}]}
+      ]}},
+  "experiments": [],
+  "codexUsage": {"fiveHourPercent": 82, "fiveHourReset": "21:29", "weekPercent": 55, "weekReset": "9/26 16:15", "resetCards": 3}
+}

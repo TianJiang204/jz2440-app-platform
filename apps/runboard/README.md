@@ -94,11 +94,40 @@ executed board flow, and does not perform automatic recovery or permanent
 deployment. LCD visual inspection, physical reconnect, and Qtopia state after
 a real stop remain on-site checks.
 
-## Final platform installation and hardware regression record
+## Dual-GPU upgrade
 
-The final target is installed at the standard platform application path and is
-registered with `appctl`. It persists across Reset but is not an autostart item;
-the default post-Reset state remains Qtopia. The installed target is 44876 bytes
+RunBoard associates GPU compute processes with devices by UUID. Each device
+shows utilization, VRAM usage, and up to two experiments ordered by the VRAM
+used on that device; an additional count represents further jobs. A single
+job using both devices appears in both cards. CPU and RAM remain in the
+header, while the Codex quota remains in the footer. Unknown job identities
+are displayed as `UNKNOWN` rather than guessed.
+
+The GPU-card RB1 fields are a compact extension to version 1. Host snapshots
+retain the complete per-device lists; the frame carries only the two displayed
+rows and the additional count per GPU. The encoder rejects frames exceeding
+the target's receive limit. Device UUIDs remain on the host for association
+and are not required on the screen. Old snapshots without device lists retain
+the legacy frame layout.
+
+The dual-GPU target is installed at the platform application path. The
+installed binary is 46784 bytes, SHA256
+`C404BE1EC3AB7A8BCCDB5D5EAF08872945490EC1DE7EDF7BE7183FA03EC88EFC`.
+After a controlled software reboot, the shell and Qtopia returned normally,
+the installed binary and rollback backup retained their checksums, and live
+RB1 frames again passed length, CRC, parse and draw checks. A normal stop
+returned APPSTOP RC=0 and restored Qtopia. The user confirmed the dual-GPU
+LCD layout before installation.
+
+Preview the two-device mock with `python apps/runboard/preview/runboard_preview.py --scenario dual_gpu`.
+The preview contains example identities only. For a real server, use the local
+ignored configuration; server and experiment polling intervals are unchanged.
+
+## Previous platform installation and hardware regression record
+
+The previously accepted single-GPU target was installed at the standard platform application path and is
+registered with `appctl`. It persisted across Reset but was not an autostart item;
+the default post-Reset state remains Qtopia. That target was 44876 bytes
 with SHA256
 `917F8028CCD6922D2F41D82B83F840FCF4CAD81ECA8371B9FE77F2F20E9C8B66`.
 

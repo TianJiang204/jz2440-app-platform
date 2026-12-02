@@ -1,5 +1,7 @@
 import unittest
 from datetime import datetime, timezone, timedelta
+import json
+import logging
 from pathlib import Path
 
 from apps.runboard.collector.config import RunBoardConfig, SSHConfig
@@ -12,7 +14,13 @@ from apps.runboard.collector.parsers import (
     parse_nvidia_gpus,
     parse_ps,
 )
-from apps.runboard.collector.server_provider import PROBE_COMMAND, SSHServerProvider, _matrix_metadata_command
+from apps.runboard.collector.server_provider import (
+    PROBE_COMMAND,
+    SSHServerProvider,
+    _matrix_metadata_command,
+    _metadata_command,
+    _parse_metadata,
+)
 from apps.runboard.collector.ssh_transport import SSHError, SSHResult, SSHTransport
 from apps.runboard.shared.state_model import load_snapshot
 
@@ -119,8 +127,45 @@ class CollectorTests(unittest.TestCase):
     def test_matrix_metadata_probe_is_read_only_and_uses_explicit_files(self):
         command = _matrix_metadata_command({123: "/private/formal/cells/cell_008"})
         self.assertIn("formal_matrix_plan.json", command)
+        self.assertIn("formal_matrix_completion_audit.json", command)
+        self.assertIn("$HOME", command)
         self.assertIn("completion_manifest.json", command)
         self.assertIn("__RUNBOARD_MATRIX_PLAN__", command)
+        self.assertNotRegex(command, r"\b(kill|pkill|mv|chmod|systemctl|tee|touch)\b")
+
+    def test_nested_plan_status_and_training_log_supply_generic_progress(self):
+        plan = {
+            "dataset": "DATASET-A",
+            "protocol": {"epochs": 50, "iters_per_epoch": 28, "seed": 0},
+        }
+        status = (
+            "dataset\tseed\toutput_root\tstart_time\tend_time\treturn_code\n"
+            "DATASET-A\t0\t/private/output\t2026-09-20T16:50:48+08:00\tRUNNING\t-\n"
+        )
+        log = "Iter(train) [ 940/1400]\\nIter(train) [ 950/1400]\\n"
+        marked = "\n".join((
+            "__RUNBOARD_META__ 123 plan",
+            json.dumps(plan),
+            "__RUNBOARD_META__ 123 status",
+            status.rstrip("\\n"),
+            "__RUNBOARD_LOG__ 123",
+            log.rstrip("\\n"),
+        ))
+        metadata, errors = _parse_metadata(marked, logging.getLogger("test"))
+        item = metadata[123]
+        self.assertFalse(errors.get(123, False))
+        self.assertEqual(item.dataset, "DATASET-A")
+        self.assertEqual(item.seed, 0)
+        self.assertEqual(item.total_round, 50)
+        self.assertEqual(item.iters_per_round, 28)
+        self.assertEqual(item.current_round, 34)
+        self.assertEqual(item.started_at_source, "RELIABLE")
+
+    def test_metadata_probe_recurses_without_experiment_specific_names(self):
+        command = _metadata_command({123: "/private/formal/cells/cell_008"})
+        self.assertIn("maxdepth 7", command)
+        self.assertIn("formal_matrix_status.tsv", command)
+        self.assertIn("training.log", command)
         self.assertNotRegex(command, r"\b(kill|pkill|mv|chmod|systemctl|tee|touch)\b")
 
     def test_parse_ps_preserves_command_line(self):

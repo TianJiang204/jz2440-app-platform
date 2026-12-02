@@ -33,7 +33,7 @@ docs/                       architecture, deployment, and handoff documents
 
 `experiments` 按优先级表达主实验和第二实验；采集层可以保留超过两个。一个实验时底部显示 Codex Usage；两个实验时底部自动切换为 Second Experiment。
 
-采集层可以保留超过两个实验；Preview 只显示按“GPU active → running → GPU memory → start time”排序后的前两个。实验识别以 GPU compute PID 为入口，沿 PPID 归并到实验根进程，并结合 user、command line、work directory、tmux pane 和实验元数据，避免 DataLoader/worker 子进程被重复计数。无法可靠取得的字段使用 `null`。
+采集层保留每张 GPU 的完整实验列表，以 GPU UUID 关联 compute PID，再沿 PPID 归并子进程。每卡按该卡显存占用排序，显示前两个实验及额外数量；跨卡实验分别显示。无法可靠识别的名称显示 `UNKNOWN`，不从 PID 伪造实验名称。旧单实验和矩阵视图属于此前的设计记录。
 
 ## 本阶段边界
 

@@ -1,9 +1,12 @@
 """SSH-backed, read-only server provider for the RunBoard Preview."""
 
 from datetime import datetime
+import csv
 import json
 import logging
+from io import StringIO
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -11,7 +14,7 @@ from apps.runboard.shared.state_model import Snapshot, validate_snapshot
 
 from .config import RunBoardConfig, load_live_config
 from .experiment_detector import ExperimentDetector, ExperimentMetadata, _root_pid, _work_dir
-from .matrix_metadata import matrix_root_from_cell, parse_matrix_observations
+from .matrix_metadata import parse_matrix_observations
 from .parsers import (
     ProcessInfo,
     parse_cpu_percent,
@@ -53,9 +56,9 @@ cat /proc/uptime
 printf '%s\n' '__RUNBOARD_MEMINFO__'
 awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached):/ {print}' /proc/meminfo
 printf '%s\n' '__RUNBOARD_GPU__'
-nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>&1 || true
+nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>&1 || true
 printf '%s\n' '__RUNBOARD_GPU_COMPUTE__'
-nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>&1 || true
+nvidia-smi --query-compute-apps=pid,gpu_uuid,process_name,used_memory --format=csv,noheader,nounits 2>&1 || true
 printf '%s\n' '__RUNBOARD_PROCESSES__'
 ps -eo pid=,ppid=,user=,etimes=,stat=,args= --sort=pid
 printf '%s\n' '__RUNBOARD_TMUX__'
@@ -79,9 +82,34 @@ def _metadata_command(cells: Dict[int, str]) -> str:
     chunks: List[str] = []
     for root_pid, cell in sorted(cells.items()):
         quoted = shlex.quote(cell)
-        chunks.append("printf '__RUNBOARD_META__ %s plan\\n' '{}'; cat {}/experiment_plan.json 2>/dev/null || true".format(root_pid, quoted))
-        chunks.append("printf '__RUNBOARD_META__ %s latest\\n' '{}'; cat {}/latest_round.json 2>/dev/null || true".format(root_pid, quoted))
-        chunks.append("printf '__RUNBOARD_LOG__ %s\\n' '{}'; log=$(find {} -maxdepth 4 -type f -name '*.log' -print 2>/dev/null | head -1); if [ -z \"$log\" ]; then log=$(find {} -maxdepth 4 -type f -name '*.out' -print 2>/dev/null | head -1); fi; if [ -n \"$log\" ]; then tail -80 \"$log\"; fi".format(root_pid, quoted, quoted, quoted))
+        # Accepted runners do not all put metadata at the cell root.
+        # Discover by filename/format, never by experiment name or path.
+        chunks.append(
+            "plan=$(find {0} -maxdepth 7 -type f -name 'experiment_plan.json' "
+            "-print 2>/dev/null | head -1); "
+            "printf '__RUNBOARD_META__ {1} plan\\n'; "
+            "if [ -n \"$plan\" ]; then cat \"$plan\"; printf '\\n'; fi".format(quoted, root_pid)
+        )
+        chunks.append(
+            "latest=$(find {0} -maxdepth 7 -type f -name 'latest_round.json' "
+            "-print 2>/dev/null | head -1); "
+            "printf '__RUNBOARD_META__ {1} latest\\n'; "
+            "if [ -n \"$latest\" ]; then cat \"$latest\"; printf '\\n'; fi".format(quoted, root_pid)
+        )
+        chunks.append(
+            "status=$(find {0} -maxdepth 7 -type f -name 'formal_matrix_status.tsv' "
+            "-print 2>/dev/null | head -1); "
+            "printf '__RUNBOARD_META__ {1} status\\n'; "
+            "if [ -n \"$status\" ]; then cat \"$status\"; printf '\\n'; fi".format(quoted, root_pid)
+        )
+        chunks.append(
+            "printf '__RUNBOARD_LOG__ {0}\\n'; "
+            "log=$(find {1} -maxdepth 7 -type f -name 'training.log' "
+            "-print 2>/dev/null | head -1); "
+            "if [ -z \"$log\" ]; then log=$(find {1} -maxdepth 7 -type f "
+            "\\( -name '*.log' -o -name '*.out' \\) -print 2>/dev/null | head -1); fi; "
+            "if [ -n \"$log\" ]; then tail -200 \"$log\"; fi".format(root_pid, quoted)
+        )
     return "\n".join(chunks) or "printf '%s\\n' '__RUNBOARD_META_EMPTY__'"
 
 
@@ -94,40 +122,43 @@ def _matrix_metadata_command(cells: Dict[int, str]) -> str:
     source token; the parser chooses the candidate containing the active
     run_id and prefers the larger authoritative plan.
     """
-    roots: Dict[str, int] = {}
-    for root_pid, cell in sorted(cells.items()):
-        matrix_root = matrix_root_from_cell(cell)
-        if matrix_root and matrix_root not in roots:
-            roots[matrix_root] = root_pid
     chunks: List[str] = []
-    for matrix_root, root_pid in sorted(roots.items(), key=lambda item: item[1]):
-        quoted_root = shlex.quote(matrix_root)
-        parent_root = shlex.quote(str(PurePosixPath(matrix_root).parent))
-        chunks.append("plan_source=0")
+    for root_pid, work_dir in sorted(cells.items()):
+        quoted_work_dir = shlex.quote(work_dir)
+        # Do not require a particular ``.../cells/<cell>`` layout.  Accepted
+        # runners also keep a centralized audit outside the active work dir.
         chunks.append(
-            "for plan in $(find {root} -maxdepth 1 -type f "
-            "\\( -name 'formal_matrix_plan.json' -o -name '*shard*plan*.json' \\) "
+            "plan_source=0; seen_plans=''; "
+            "for base in {0} {0}/.. {0}/../.. {0}/../../.. {0}/../../../.. "
+            "{0}/../../../../.. {0}/../../../../../..; do "
+            "for plan in $(find \"$base\" -maxdepth 5 -type f "
+            "\\( -name 'formal_matrix_plan.json' -o -name '*shard*plan*.json' "
+            "-o -name 'formal_matrix_completion_audit.json' \\) "
             "-print 2>/dev/null); do "
-            "printf '__RUNBOARD_MATRIX_PLAN__ {pid} p%s\\n' \"$plan_source\"; "
-            "cat \"$plan\" 2>/dev/null || true; "
+            "case \"|$seen_plans|\" in *\"|$plan|\"*) continue;; esac; "
+            "seen_plans=\"$seen_plans|$plan\"; "
+            "printf '__RUNBOARD_MATRIX_PLAN__ {1} p%s\\n' \"$plan_source\"; "
+            "cat \"$plan\" 2>/dev/null || true; printf '\\n'; "
             "plan_dir=${{plan%/*}}; "
             "for manifest in \"$plan_dir\"/cells/*/completion_manifest.json; do "
             "if [ -f \"$manifest\" ]; then "
-            "printf '__RUNBOARD_MATRIX_COMPLETION__ {pid} p%s\\n' \"$plan_source\"; "
-            "cat \"$manifest\"; fi; done; "
-            "plan_source=$((plan_source+1)); done".format(root=quoted_root, pid=root_pid)
-        )
-        chunks.append(
-            "for plan in $(find {parent} -maxdepth 2 -type f "
-            "-name 'formal_matrix_plan.json' -print 2>/dev/null); do "
-            "printf '__RUNBOARD_MATRIX_PLAN__ {pid} p%s\\n' \"$plan_source\"; "
-            "cat \"$plan\" 2>/dev/null || true; "
+            "printf '__RUNBOARD_MATRIX_COMPLETION__ {1} p%s\\n' \"$plan_source\"; "
+            "cat \"$manifest\"; printf '\\n'; fi; done; "
+            "plan_source=$((plan_source+1)); done; done; "
+            "for plan in $(find \"$HOME\" -maxdepth 10 -type f "
+            "\\( -name 'formal_matrix_plan.json' -o -name '*shard*plan*.json' "
+            "-o -name 'formal_matrix_completion_audit.json' \\) "
+            "-print 2>/dev/null); do "
+            "case \"|$seen_plans|\" in *\"|$plan|\"*) continue;; esac; "
+            "seen_plans=\"$seen_plans|$plan\"; "
+            "printf '__RUNBOARD_MATRIX_PLAN__ {1} p%s\\n' \"$plan_source\"; "
+            "cat \"$plan\" 2>/dev/null || true; printf '\\n'; "
             "plan_dir=${{plan%/*}}; "
             "for manifest in \"$plan_dir\"/cells/*/completion_manifest.json; do "
             "if [ -f \"$manifest\" ]; then "
-            "printf '__RUNBOARD_MATRIX_COMPLETION__ {pid} p%s\\n' \"$plan_source\"; "
-            "cat \"$manifest\"; fi; done; "
-            "plan_source=$((plan_source+1)); done".format(parent=parent_root, pid=root_pid)
+            "printf '__RUNBOARD_MATRIX_COMPLETION__ {1} p%s\\n' \"$plan_source\"; "
+            "cat \"$manifest\"; printf '\\n'; fi; done; "
+            "plan_source=$((plan_source+1)); done".format(quoted_work_dir, root_pid)
         )
     return "\n".join(chunks) or "printf '%s\\n' '__RUNBOARD_MATRIX_EMPTY__'"
 
@@ -140,6 +171,68 @@ def _cwd_command(pids: Iterable[int]) -> str:
         "printf '__RUNBOARD_CWD__ %s ' '{}'; readlink -f /proc/{}/cwd 2>/dev/null || true".format(pid, pid)
         for pid in values
     )
+
+
+def _positive_int(value: object) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit() and int(value.strip()) > 0:
+        return int(value.strip())
+    return None
+
+
+def _plan_integer(value: Dict[str, object], protocol: Dict[str, object], keys: Tuple[str, ...]) -> Optional[int]:
+    for source in (protocol, value):
+        for key in keys:
+            parsed = _positive_int(source.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _parse_log_progress(content: str, iters_per_round: Optional[int]) -> Optional[int]:
+    explicit = list(re.finditer(
+        r"(?:epoch|round)\s*(?:\(train\))?\s*[:=]?\s*\[?\s*(\d+)\s*/\s*(\d+)",
+        content,
+        re.IGNORECASE,
+    ))
+    if explicit:
+        current = int(explicit[-1].group(1))
+        reported_total = int(explicit[-1].group(2))
+        return current if current > 0 and reported_total > 0 else None
+
+    iterations = list(re.finditer(
+        r"Iter\s*\(\s*train\s*\)\s*\[\s*(\d+)\s*/\s*(\d+)",
+        content,
+        re.IGNORECASE,
+    ))
+    if not iterations or not iters_per_round:
+        return None
+    current_iteration = int(iterations[-1].group(1))
+    if current_iteration <= 0:
+        return None
+    # The log reports optimizer iterations while RunBoard reports the
+    # current cell epoch/round.
+    return (current_iteration + iters_per_round - 1) // iters_per_round
+
+
+def _parse_status_row(content: str) -> Optional[Dict[str, object]]:
+    rows = csv.DictReader(StringIO(content), delimiter="\t")
+    try:
+        row = next(rows)
+    except StopIteration:
+        return None
+    if not row:
+        return None
+    parsed: Dict[str, object] = {}
+    for key in ("dataset", "start_time"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            parsed[key] = value.strip()
+    seed = _positive_int(row.get("seed"))
+    if seed is not None:
+        parsed["seed"] = seed
+    return parsed
 
 
 def _parse_metadata(text: str, logger: logging.Logger) -> Tuple[Dict[int, ExperimentMetadata], Dict[int, bool]]:
@@ -155,17 +248,55 @@ def _parse_metadata(text: str, logger: logging.Logger) -> Tuple[Dict[int, Experi
         content = "\n".join(buffer).strip()
         if kind == "log":
             errors[pid] = bool(content and any(token in content.lower() for token in ("traceback", "runtimeerror", "cuda out of memory", "error")))
+            previous = metadata.get(pid, ExperimentMetadata())
+            current_round = _parse_log_progress(content, previous.iters_per_round)
+            if current_round is not None:
+                metadata[pid] = ExperimentMetadata(
+                    name=previous.name,
+                    dataset=previous.dataset,
+                    seed=previous.seed,
+                    total_round=previous.total_round,
+                    current_round=current_round,
+                    metric_name=previous.metric_name,
+                    metric_value=previous.metric_value,
+                    error=previous.error,
+                    progress_scope=previous.progress_scope,
+                    started_at=previous.started_at,
+                    started_at_source=previous.started_at_source,
+                    iters_per_round=previous.iters_per_round,
+                )
             return
         if not content:
+            return
+        previous = metadata.get(pid, ExperimentMetadata())
+        if kind == "status":
+            value = _parse_status_row(content)
+            if value is None:
+                return
+            started_at = _parse_timestamp(value.get("start_time")) or previous.started_at
+            metadata[pid] = ExperimentMetadata(
+                name=previous.name,
+                dataset=value.get("dataset") or previous.dataset,
+                seed=value.get("seed") if value.get("seed") is not None else previous.seed,
+                total_round=previous.total_round,
+                current_round=previous.current_round,
+                metric_name=previous.metric_name,
+                metric_value=previous.metric_value,
+                error=previous.error,
+                progress_scope=previous.progress_scope,
+                started_at=started_at,
+                started_at_source="RELIABLE" if started_at is not None else previous.started_at_source,
+                iters_per_round=previous.iters_per_round,
+            )
             return
         try:
             value = json.loads(content)
         except ValueError as error:
             logger.debug("metadata JSON ignored for root %s: %s", pid, error)
             return
-        previous = metadata.get(pid, ExperimentMetadata())
         if kind == "plan":
             protocol = value.get("protocol") if isinstance(value, dict) else {}
+            protocol = protocol if isinstance(protocol, dict) else {}
             explicit_started = None
             explicit_started_source = None
             if isinstance(value, dict):
@@ -180,17 +311,32 @@ def _parse_metadata(text: str, logger: logging.Logger) -> Tuple[Dict[int, Experi
                         if explicit_started is not None:
                             explicit_started_source = "INFERRED"
                             break
+            total_round = _plan_integer(
+                value,
+                protocol,
+                ("global_rounds", "rounds", "total_rounds", "epochs", "total_epochs"),
+            )
+            iters_per_round = _plan_integer(
+                value,
+                protocol,
+                ("iters_per_round", "itersPerRound", "iters_per_epoch", "itersPerEpoch"),
+            )
+            seed = value.get("seed")
+            if seed is None:
+                seed = protocol.get("seed")
             metadata[pid] = ExperimentMetadata(
-                name=value.get("run_id") or previous.name,
+                name=(value.get("run_id") or value.get("experiment") or previous.name),
                 dataset=value.get("dataset") or previous.dataset,
-                seed=value.get("seed") if value.get("seed") is not None else previous.seed,
-                total_round=protocol.get("global_rounds") if isinstance(protocol, dict) else previous.total_round,
+                seed=seed if isinstance(seed, int) and not isinstance(seed, bool) else previous.seed,
+                total_round=total_round or previous.total_round,
                 current_round=previous.current_round,
                 metric_name=previous.metric_name,
                 metric_value=previous.metric_value,
                 error=previous.error,
+                progress_scope=previous.progress_scope,
                 started_at=explicit_started or previous.started_at,
                 started_at_source=explicit_started_source or previous.started_at_source,
+                iters_per_round=iters_per_round or previous.iters_per_round,
             )
         elif kind == "latest":
             round_value = value.get("round") if isinstance(value, dict) else None
@@ -203,8 +349,10 @@ def _parse_metadata(text: str, logger: logging.Logger) -> Tuple[Dict[int, Experi
                 metric_name=previous.metric_name,
                 metric_value=previous.metric_value,
                 error=previous.error,
+                progress_scope=previous.progress_scope,
                 started_at=previous.started_at,
                 started_at_source=previous.started_at_source,
+                iters_per_round=previous.iters_per_round,
             )
 
     for line in text.splitlines():
@@ -232,8 +380,10 @@ def _parse_metadata(text: str, logger: logging.Logger) -> Tuple[Dict[int, Experi
             metric_name=previous.metric_name,
             metric_value=previous.metric_value,
             error=has_error,
+            progress_scope=previous.progress_scope,
             started_at=previous.started_at,
             started_at_source=previous.started_at_source,
+            iters_per_round=previous.iters_per_round,
         )
     return metadata, errors
 
@@ -244,9 +394,7 @@ def _metadata_cells(processes: Dict[int, ProcessInfo], roots: Iterable[int]) -> 
         commands = [process.command for process in processes.values() if _root_pid(process.pid, processes) == root]
         work_dir = next((_work_dir(command) for command in commands if _work_dir(command)), None)
         if work_dir:
-            path = PurePosixPath(work_dir)
-            if len(path.parents) >= 3:
-                cells[root] = str(path.parents[2])
+            cells[root] = work_dir
     return cells
 
 
@@ -259,12 +407,23 @@ def _aggregate_gpu(gpus: List[object]) -> Dict[str, Optional[float]]:
     used = [item.memory_used_mib for item in values if item.memory_used_mib is not None]
     total = [item.memory_total_mib for item in values if item.memory_total_mib is not None]
     temperature = [item.temperature_c for item in values if item.temperature_c is not None]
+    devices = [{
+        "index": str(item.index if item.index is not None else ordinal),
+        "uuid": item.uuid,
+        "name": item.name or "GPU",
+        "utilizationPercent": item.utilization_percent,
+        "memoryUsedGiB": item.memory_used_mib / 1024.0 if item.memory_used_mib is not None else None,
+        "memoryTotalGiB": item.memory_total_mib / 1024.0 if item.memory_total_mib is not None else None,
+        "temperatureC": item.temperature_c,
+        "experiments": [],
+    } for ordinal, item in enumerate(values) if item.uuid]
     return {
         "name": names[0] if len(names) == 1 else ("{} GPUs".format(len(names)) if names else None),
         "utilizationPercent": sum(util) / len(util) if util else None,
         "memoryUsedGiB": sum(used) / 1024.0 if used else None,
         "memoryTotalGiB": sum(total) / 1024.0 if total else None,
         "temperatureC": max(temperature) if temperature else None,
+        "devices": devices,
     }  # type: ignore
 
 
@@ -339,7 +498,8 @@ class SSHServerProvider:
         preliminary = detector.detect(processes, gpu_processes, now=observation_time)
         roots = [int(item["_rootPid"]) for item in preliminary]
 
-        cwd_result = self.transport.run(_cwd_command(roots)).stdout if roots else ""
+        cwd_pids = set(roots) | {item.pid for item in gpu_processes}
+        cwd_result = self.transport.run(_cwd_command(cwd_pids)).stdout if cwd_pids else ""
         for line in cwd_result.splitlines():
             fields = line.split(None, 2)
             if len(fields) == 3 and fields[0] == "__RUNBOARD_CWD__":
@@ -352,11 +512,6 @@ class SSHServerProvider:
         cells = _metadata_cells(processes, roots)
         metadata_text = self.transport.run(_metadata_command(cells)).stdout if cells else ""
         matrix_text = self.transport.run(_matrix_metadata_command(cells)).stdout if cells else ""
-        matrix_by_root = parse_matrix_observations(
-            matrix_text,
-            {root_pid: PurePosixPath(cell).name for root_pid, cell in cells.items()},
-            self.config.job_display_names,
-        )
         metadata, log_errors = _parse_metadata(metadata_text, self.logger)
         for root_pid, has_error in log_errors.items():
             previous = metadata.get(root_pid, ExperimentMetadata())
@@ -364,9 +519,41 @@ class SSHServerProvider:
                 name=previous.name, dataset=previous.dataset, seed=previous.seed,
                 total_round=previous.total_round, current_round=previous.current_round,
                 metric_name=previous.metric_name, metric_value=previous.metric_value, error=has_error,
+                progress_scope=previous.progress_scope,
                 started_at=previous.started_at, started_at_source=previous.started_at_source,
+                iters_per_round=previous.iters_per_round,
             )
         experiments = detector.detect(processes, gpu_processes, metadata, now=observation_time)
+        gpu_devices = _aggregate_gpu(gpus).get("devices", [])
+        for device in gpu_devices:
+            device["experiments"] = []
+        device_by_uuid = {device["uuid"]: device for device in gpu_devices}
+        for experiment in experiments:
+            for gpu_uuid in experiment.get("_gpuUUIDs", []):
+                target = device_by_uuid.get(gpu_uuid)
+                assignment = {key: experiment.get(key) for key in ("name", "user", "status")}
+                assignment["memoryMiB"] = experiment.get("_gpuMemoryByUUID", {}).get(gpu_uuid, 0)
+                if target is not None:
+                    target["experiments"].append(assignment)
+        for device in gpu_devices:
+            device["experiments"].sort(key=lambda item: (-item["memoryMiB"], item["name"], item["user"]))
+        active_hints = {
+            int(item["_rootPid"]): {
+                "name": item.get("name"),
+                "dataset": item.get("dataset"),
+                "seed": item.get("seed"),
+                "method": item.get("name"),
+                "commandIdentity": item.get("_commandIdentity"),
+                "workDir": item.get("_cwd") or cells.get(int(item["_rootPid"])),
+            }
+            for item in experiments
+        }
+        matrix_by_root = parse_matrix_observations(
+            matrix_text,
+            {root_pid: PurePosixPath(cell).name for root_pid, cell in cells.items()},
+            self.config.job_display_names,
+            active_hints,
+        )
         clean_experiments = [
             {key: value for key, value in item.items() if not key.startswith("_")}
             for item in experiments
@@ -374,7 +561,10 @@ class SSHServerProvider:
         job = None
         if experiments:
             matrix = matrix_by_root.get(int(experiments[0]["_rootPid"]))
-            if matrix:
+            # A plan found elsewhere is not enough.  The active process must
+            # be joined to exactly one cell before matrix fields reach the UI;
+            # otherwise an unrelated 45-cell audit could be displayed.
+            if matrix and matrix.current_cell is not None:
                 job = {
                     "name": matrix.job_name,
                     "matrixCompleted": matrix.matrix_completed,
@@ -399,6 +589,7 @@ class SSHServerProvider:
         uptime = parse_uptime(sections.get("RUNBOARD_UPTIME", ""))
         cpu = parse_cpu_percent(sections.get("RUNBOARD_CPU", ""))
         gpu = _aggregate_gpu(gpus)
+        gpu["devices"] = gpu_devices
         gpu_text = sections.get("RUNBOARD_GPU", "")
         degraded = cpu is None or total_kib is None or (not gpus and "NVIDIA-SMI" in gpu_text)
         errors = []

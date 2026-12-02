@@ -87,8 +87,52 @@ def _completion_identity(value: Dict[str, Any]) -> Optional[str]:
 
 
 def _completion_is_success(value: Dict[str, Any]) -> bool:
+    passed = value.get("passed")
+    if passed is True:
+        return True
     status = _text(value.get("status"))
-    return bool(status and status.lower().startswith("completed"))
+    if status and status.lower().startswith("completed"):
+        return True
+    return value.get("return_code") in {0, "0"} and status not in {"failed", "error"}
+
+
+def _normalized(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+
+def _cell_list(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = plan.get("cells")
+    if not isinstance(raw, list):
+        raw = plan.get("planned_cells")
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _cell_matches_hint(cell: Dict[str, Any], hint: Dict[str, Any]) -> Tuple[bool, bool]:
+    """Return (match, exact) using explicit cell fields and active-job hints.
+
+    Dataset and seed are required.  A method/run token is preferred; if the
+    pair is unique in the selected plan, the match is still usable but marked
+    inferred.  This keeps directory layout from becoming an implicit source
+    of matrix truth.
+    """
+    dataset = _normalized(_cell_value(cell, "dataset", "dataset_name", "datasetName"))
+    hint_dataset = _normalized(hint.get("dataset"))
+    if not dataset or not hint_dataset or dataset != hint_dataset:
+        return False, False
+    cell_seed = _cell_value(cell, "seed")
+    hint_seed = hint.get("seed")
+    if cell_seed is None or hint_seed is None or str(cell_seed) != str(hint_seed):
+        return False, False
+    cell_methods = [
+        _normalized(_cell_value(cell, "method_name", "methodName", "method", "method_id", "methodId", "run_id", "runId")),
+    ]
+    hint_text = " ".join(
+        str(hint.get(key) or "")
+        for key in ("name", "method", "commandIdentity", "workDir")
+    )
+    normalized_hint = _normalized(hint_text)
+    method_match = any(token and (token in normalized_hint or normalized_hint in token) for token in cell_methods)
+    return True, method_match
 
 
 def _safe_matrix_version(value: Optional[str]) -> Optional[str]:
@@ -151,15 +195,18 @@ def _events(text: str) -> Iterable[Tuple[str, int, str, Dict[str, Any]]]:
 
 
 def parse_matrix_observations(text: str, active_run_ids: Dict[int, str],
-                              display_name_overrides: Optional[Dict[str, str]] = None) -> Dict[int, MatrixMetadata]:
+                              display_name_overrides: Optional[Dict[str, str]] = None,
+                              active_hints: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[int, MatrixMetadata]:
     """Normalize marked plan/completion JSON keyed by detector root PID.
 
-    A matrix total is taken only from the explicit plan cell list.  Completed
-    count is taken only from successful completion-manifest observations.
-    Current-cell identity is joined by the active cell run id discovered from
-    the process working directory.  Missing joins remain unknown.
+    A matrix total is taken only from an explicit plan cell list.  Completed
+    count comes from an explicit audit counter, cell completion flags, or
+    successful completion-manifest observations.  Current-cell identity is
+    joined by the active cell run id or a unique dataset/seed/method hint.
+    Missing or ambiguous joins remain unknown.
     """
     overrides = display_name_overrides or {}
+    hints = active_hints or {}
     plans: Dict[int, Dict[str, Dict[str, Any]]] = {}
     completions: Dict[int, Dict[str, List[Dict[str, Any]]]] = {}
     for marker, root_id, source, value in _events(text):
@@ -172,27 +219,24 @@ def parse_matrix_observations(text: str, active_run_ids: Dict[int, str],
     for root_id, candidates in plans.items():
         active_run_id = active_run_ids.get(root_id)
 
-        def candidate_score(item: Tuple[str, Dict[str, Any]]) -> Tuple[bool, int]:
+        hint = hints.get(root_id, {})
+
+        def candidate_score(item: Tuple[str, Dict[str, Any]]) -> Tuple[bool, bool, int]:
             _source, candidate = item
-            raw_cells = candidate.get("cells")
-            raw_cells = raw_cells if isinstance(raw_cells, list) else candidate.get("planned_cells")
-            cells = raw_cells if isinstance(raw_cells, list) else []
-            contains_active = any(
-                isinstance(cell, dict) and active_run_id and _cell_identity(cell) == active_run_id
-                for cell in cells
-            )
-            return contains_active, len(cells)
+            cells = _cell_list(candidate)
+            contains_active = any(active_run_id and _cell_identity(cell) == active_run_id for cell in cells)
+            contains_hint = any(_cell_matches_hint(cell, hint)[0] for cell in cells) if hint else False
+            return contains_active, contains_hint, len(cells)
 
         source, plan = max(candidates.items(), key=candidate_score)
-        raw_cells = plan.get("cells")
-        cells = raw_cells if isinstance(raw_cells, list) else plan.get("planned_cells")
-        cells = cells if isinstance(cells, list) else []
+        cells = _cell_list(plan)
         matrix_total = len(cells) if cells else _integer(plan.get("matrix_total"))
         matrix_version = _plan_version(plan)
         job_name, job_source = _job_name(plan, matrix_version, overrides)
         current_cell: Optional[int] = None
         method: Optional[str] = None
         cell_source = UNKNOWN
+        current_source = UNKNOWN
         for cell in cells:
             if not isinstance(cell, dict):
                 continue
@@ -201,6 +245,15 @@ def parse_matrix_observations(text: str, active_run_ids: Dict[int, str],
                 method = _text(_cell_value(cell, "method_name", "methodName", "method", "method_id", "methodId"))
                 cell_source = RELIABLE
                 break
+        if current_cell is None and hint:
+            hinted = [cell for cell in cells if _cell_matches_hint(cell, hint)[0]]
+            exact_hinted = [cell for cell in hinted if _cell_matches_hint(cell, hint)[1]]
+            selected_hinted = exact_hinted if exact_hinted else hinted
+            if len(selected_hinted) == 1:
+                selected_cell = selected_hinted[0]
+                current_cell = _cell_index(selected_cell)
+                method = _text(_cell_value(selected_cell, "method_name", "methodName", "method", "method_id", "methodId"))
+                cell_source = RELIABLE if exact_hinted else INFERRED
 
         selected_ids = {
             _cell_identity(cell) for cell in cells
@@ -212,12 +265,7 @@ def parse_matrix_observations(text: str, active_run_ids: Dict[int, str],
             candidate_version = _plan_version(candidate)
             if selected_version and candidate_version and candidate_version != selected_version:
                 continue
-            raw_candidate_cells = candidate.get("cells")
-            raw_candidate_cells = (
-                raw_candidate_cells if isinstance(raw_candidate_cells, list)
-                else candidate.get("planned_cells")
-            )
-            candidate_cells = raw_candidate_cells if isinstance(raw_candidate_cells, list) else []
+            candidate_cells = _cell_list(candidate)
             candidate_ids = {
                 _cell_identity(cell) for cell in candidate_cells
                 if isinstance(cell, dict) and _cell_identity(cell)
@@ -226,21 +274,31 @@ def parse_matrix_observations(text: str, active_run_ids: Dict[int, str],
                 continue
             manifest_candidates.extend(completions.get(root_id, {}).get(candidate_source, []))
 
-        seen: set[str] = set()
-        completed = 0
-        for ordinal, manifest in enumerate(manifest_candidates):
-            if not _completion_is_success(manifest):
-                continue
-            identity = _completion_identity(manifest) or "manifest:" + str(ordinal)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            completed += 1
+        explicit_completed = _integer(plan.get("completed_cells"))
+        if explicit_completed is not None:
+            completed = explicit_completed
+        else:
+            seen: set[str] = set()
+            completed = 0
+            for cell in cells:
+                if _completion_is_success(cell):
+                    identity = _completion_identity(cell) or "cell:" + str(completed)
+                    if identity not in seen:
+                        seen.add(identity)
+                        completed += 1
+            for ordinal, manifest in enumerate(manifest_candidates):
+                if not _completion_is_success(manifest):
+                    continue
+                identity = _completion_identity(manifest) or "manifest:" + str(ordinal)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                completed += 1
 
         sources = {
             "job_name": job_source,
             "matrix_total": RELIABLE if cells or matrix_total is not None else UNKNOWN,
-            "matrix_completed": RELIABLE if completed else UNKNOWN,
+            "matrix_completed": RELIABLE if explicit_completed is not None or completed else UNKNOWN,
             "current_cell": cell_source,
             "method": cell_source,
             "matrix_version": RELIABLE if matrix_version else UNKNOWN,

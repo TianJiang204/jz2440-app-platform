@@ -97,6 +97,52 @@ class MatrixMetadataTests(unittest.TestCase):
         self.assertEqual(metadata.matrix_completed, 10)
         self.assertEqual(metadata.method, "PromptFL-style-CD")
 
+    def test_central_audit_joins_by_active_dataset_seed_and_method(self):
+        audit = {
+            "matrix_version": "ijml-centralized-3-v1",
+            "planned_cells": [
+                {"index": 1, "method_name": "IJML-Centralized", "dataset": "levir_cd", "seed": 0, "passed": True},
+                {"index": 2, "method_name": "IJML-Centralized", "dataset": "levir_cd", "seed": 1, "passed": False},
+                {"index": 3, "method_name": "IJML-Centralized", "dataset": "whucd", "seed": 1, "passed": False},
+            ],
+            "completed_cells": 1,
+        }
+        text = "__RUNBOARD_MATRIX_PLAN__ 9 audit\n" + json.dumps(audit)
+        metadata = parse_matrix_observations(
+            text,
+            {9: "runtime"},
+            {"ijml-centralized-3-v1": "IJML Centralized"},
+            {9: {"name": "ijml_centralized_formal_20260920", "dataset": "levir_cd", "seed": 1}},
+        )[9]
+        self.assertEqual(metadata.job_name, "IJML Centralized")
+        self.assertEqual(metadata.matrix_total, 3)
+        self.assertEqual(metadata.matrix_completed, 1)
+        self.assertEqual(metadata.current_cell, 2)
+        self.assertEqual(metadata.method, "IJML-Centralized")
+        self.assertEqual(metadata.field_sources["current_cell"], RELIABLE)
+
+    def test_central_audit_does_not_guess_when_method_is_ambiguous(self):
+        audit = {
+            "matrix_version": "matrix-v1",
+            "cells": [
+                {"index": 1, "method_name": "METHOD-A", "dataset": "levir_cd", "seed": 1},
+                {"index": 2, "method_name": "METHOD-B", "dataset": "levir_cd", "seed": 1},
+            ],
+            "completed_cells": 0,
+        }
+        text = "__RUNBOARD_MATRIX_PLAN__ 10 audit\n" + json.dumps(audit)
+        metadata = parse_matrix_observations(
+            text,
+            {10: "runtime"},
+            None,
+            {10: {"name": "unrelated-run", "dataset": "levir_cd", "seed": 1}},
+        )[10]
+        self.assertEqual(metadata.matrix_total, 2)
+        self.assertEqual(metadata.matrix_completed, 0)
+        self.assertEqual(metadata.field_sources["matrix_completed"], RELIABLE)
+        self.assertIsNone(metadata.current_cell)
+        self.assertEqual(metadata.field_sources["current_cell"], UNKNOWN)
+
 
 if __name__ == "__main__":
     unittest.main()

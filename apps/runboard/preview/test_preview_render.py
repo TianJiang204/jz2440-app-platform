@@ -69,7 +69,7 @@ class PreviewRenderTests(unittest.TestCase):
         canvas = render_canvas(self.snapshots["idle"])
         texts = [str(text) for text in canvas.texts]
         self.assertIn("NO ACTIVE EXPERIMENT", texts)
-        self.assertTrue(any(text.startswith("CPU 8% RAM 20% GPU 0% 0.4/16G") for text in texts))
+        self.assertIn("CPU 8% RAM 20%", texts)
         self.assertIn("92%", texts)
         self.assertIn("76%", texts)
         self.assertIn("15:27", texts)
@@ -87,7 +87,7 @@ class PreviewRenderTests(unittest.TestCase):
     def test_double_uses_final_header_and_hides_single_experiment_footer_fields(self):
         canvas = render_canvas(self.snapshots["double"])
         texts = [str(text) for text in canvas.texts]
-        self.assertTrue(any(text.startswith("CPU 91% RAM 89% GPU 98% 15.2/16G") for text in texts))
+        self.assertIn("CPU 91% RAM 89%", texts)
         self.assertNotIn("METRIC", texts)
         self.assertNotIn("VRAM", texts)
         self.assertFalse(any(text.startswith("UPDATED ") for text in texts))
@@ -111,7 +111,7 @@ class PreviewRenderTests(unittest.TestCase):
         self.assertIn("MATRIX 7/45", matrix)
         self.assertIn("CELL 8/45", matrix)
         self.assertIn("ROUND 37/50", matrix)
-        self.assertTrue(any("GPU 17% 9.8/16G" in str(text) for text in matrix))
+        self.assertIn("CPU 6% RAM 12%", matrix)
         self.assertIn("11%", matrix)
         self.assertIn("35%", matrix)
         self.assertIn("21:09", matrix)
@@ -144,7 +144,7 @@ class PreviewRenderTests(unittest.TestCase):
         self.assertEqual(resource_args[0], 468 * 2)
         self.assertEqual(resource_args[1], 28 * 2)
         self.assertEqual(resource_kwargs["anchor"], "ne")
-        self.assertIn("GPU ", resources)
+        self.assertNotIn("GPU ", resources)
         self.assertNotIn("VRAM ", resources)
         self.assertNotIn("VRAM", [text for text in canvas.texts if text == "VRAM"])
         self.assertFalse(any(
@@ -155,7 +155,7 @@ class PreviewRenderTests(unittest.TestCase):
     def test_matrix_header_keeps_compact_gpu_memory_inside_resource_line(self):
         canvas = render_canvas(self.snapshots["matrix_single"])
         resources = next(text for text in canvas.texts if str(text).startswith("CPU "))
-        self.assertEqual(resources, "CPU 6% RAM 12% GPU 17% 9.8/16G")
+        self.assertEqual(resources, "CPU 6% RAM 12%")
         self.assertLessEqual(len(resources), 44)
 
     def test_matrix_quota_colors_match_percentage_and_bar(self):
@@ -210,7 +210,7 @@ class PreviewRenderTests(unittest.TestCase):
         for name, status in (("single", "RUNNING"), ("completed", "COMPLETED"), ("error", "ERROR")):
             texts = [str(text) for text in render(self.snapshots[name])]
             self.assertIn(status, texts)
-            self.assertTrue(any(text.startswith("CPU ") and "GPU " in text for text in texts))
+            self.assertTrue(any(text.startswith("CPU ") and "RAM " in text for text in texts))
             self.assertNotIn("METRIC", texts)
             self.assertNotIn("VRAM", texts)
             for legacy in ("CODEX", "5H", "WEEK", "RESET", "RC"):
@@ -234,7 +234,7 @@ class PreviewRenderTests(unittest.TestCase):
         texts = [str(text) for text in render(snapshot)]
         self.assertIn("ONLINE", texts)
         self.assertIn("ERROR", texts)
-        self.assertTrue(any(text.startswith("CPU 18% RAM 32% GPU 4% 1.1/16G") for text in texts))
+        self.assertIn("CPU 18% RAM 32%", texts)
         self.assertNotIn("DEGRADED", texts)
 
     def test_degraded_server_keeps_known_resources_and_uses_distinct_status(self):
@@ -249,7 +249,7 @@ class PreviewRenderTests(unittest.TestCase):
 
         texts = [str(text) for text in render(snapshot)]
         self.assertIn("DEGRADED", texts)
-        self.assertTrue(any(text.startswith("CPU 18% RAM 32% GPU --% --/--G") for text in texts))
+        self.assertIn("CPU 18% RAM 32%", texts)
         self.assertIn("NO ACTIVE EXPERIMENT", texts)
         self.assertNotIn("SERVER OFFLINE", texts)
         self.assertNotIn("UPDATED --", texts)
@@ -269,7 +269,7 @@ class PreviewRenderTests(unittest.TestCase):
         self.assertIn("NO LIVE SERVER DATA", offline)
         self.assertNotIn("CURRENT EXPERIMENT", offline)
         self.assertNotIn("NO ACTIVE EXPERIMENT", offline)
-        self.assertIn("CPU --% RAM --% GPU --% --/--G", offline)
+        self.assertIn("CPU --% RAM --%", offline)
         self.assertEqual(offline.count("SERVER OFFLINE"), 1)
 
     def test_stale_fixture_uses_absolute_codex_reset_display(self):
@@ -283,7 +283,7 @@ class PreviewRenderTests(unittest.TestCase):
         stale = self.snapshots["stale_after_last_good"]
         rendered = render(stale)
         self.assertIn("STALE", rendered)
-        self.assertTrue(any(text.startswith("CPU 42% RAM 58% GPU 73% 6.4/16G") for text in rendered))
+        self.assertIn("CPU 42% RAM 58%", rendered)
         self.assertIn("Prompt Horizontal Formal V6", rendered)
         self.assertIn("MATRIX 12/45", rendered)
         self.assertIn("CELL 13/45", rendered)

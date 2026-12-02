@@ -11,7 +11,7 @@ JSON snapshot { server, experiments, codexUsage, updatedAt }
 
 Provider 先在 Windows Host 上归一化为该快照。Host Aggregator 独立合并
 Server Provider 和 CodexUsage Provider，并为两个数据源分别维护 freshness。
-UI 不直接依赖 Provider；本阶段仍不连接串口或 target。
+UI 不直接依赖 Provider；实际板端通过现有 Board Controller 和串口接收。
 
 字段约定：
 
@@ -37,9 +37,11 @@ RB1|L=<payload bytes>|V=1|SEQ=7|SF=fresh|CF=stale|...|CRC=ABCD\n
 
 Payload 是缩写 TLV（例如 `CPU`、`GMU`、`E0N`、`C5`），字符串使用 percent
 encoding，未知值使用 `?`。`L` 检查完整长度，`CRC` 为 CRC-16-CCITT，换行
-提供帧边界。板端编码最多包含优先级最高的两个实验；Host state 仍保留完整列表。
+提供帧边界。双 GPU 模式使用 `GC` 和 `G0`/`G1` 字段：`I` 为编号、`P` 为利用率、
+`MU/MT` 为显存、`C` 为显示行数、`X` 为额外实验数量、`E0N/E0U` 和
+`E1N/E1U` 为名称及用户。每卡按该卡显存占用选前两项；Host 保留完整列表。
+板端接收上限为 767 字节，编码器拒绝超长帧；显示名称按编码长度截断。
 `FrameDecoder` 支持分片和连续帧，并拒绝截断、非法长度及 checksum 错误。
 
-`apps/runboard/host/transport.py` 当前只提供 `MemoryTransport`；真实
-`SerialTransport`、COM 口和 target 集成留待后续明确任务。已有的
-`apps/codex-monitor/protocol` 与 `platform/host/board-controller` 保持不变。
+`apps/runboard/host/transport.py` 提供本地传输；真实串口由 Windows Bridge 的
+现有 Board Controller 管理。Codex Monitor 协议保持独立。
